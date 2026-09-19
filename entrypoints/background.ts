@@ -1,13 +1,18 @@
 import { browser } from "wxt/browser";
 import { z } from "zod";
+import { isAllowedSelector } from "../lib/dom";
 import { evaluate } from "../lib/jev";
 import { providers, providerKeyLabel, resolveProvider } from "../lib/providers";
 import {
+  addRule,
+  ADWALL_SELECTOR,
   contextSchema,
   locationSchema,
+  mergeRules,
   POLICY_VERSION,
   ANALYSIS_VERSION,
   shouldAutoAnalyze,
+  shouldAutoAnalyzeWall,
   profileSchema,
   snapshotSchema,
   unwrap,
@@ -41,6 +46,7 @@ const uiMessage = z.discriminatedUnion("type", [
     enabled: z.boolean(),
   }),
   z.object({ type: z.literal("forget"), tabId: z.number().int() }),
+  z.object({ type: z.literal("pick"), tabId: z.number().int() }),
 ]);
 const pageMessage = z.discriminatedUnion("type", [
   z.object({
@@ -48,16 +54,30 @@ const pageMessage = z.discriminatedUnion("type", [
     context: contextSchema,
     hiddenCount: z.number().int().min(0).max(1200),
   }),
-  z.object({ type: z.literal("visit"), context: contextSchema }),
+  z.object({
+    type: z.literal("visit"),
+    context: contextSchema,
+    reason: z.literal("wall").optional(),
+  }),
+  z.object({
+    type: z.literal("picked"),
+    context: contextSchema,
+    selector: z.string().min(1).max(400).refine(isAllowedSelector),
+  }),
+  z.object({ type: z.literal("pickEnd"), context: contextSchema }),
 ]);
+const PICK_SESSION_MS = 5 * 60_000;
 const profileKey = (key: string) => `profile:${key}`;
 const attemptKeyFor = (key: string) => `auto:${key}:a${ANALYSIS_VERSION}`;
+const wallAttemptKeyFor = (key: string) => `wall:${key}:a${ANALYSIS_VERSION}`;
 
 export default defineBackground(() => {
   const action = browser.action ?? browser.browserAction;
   const jobs = new Map<string, Promise<void>>();
   const tabJobs = new Set<number>();
   const tabErrors = new Map<number, string>();
+  // Picker rules are only accepted from a tab the popup armed moments ago.
+  const picking = new Map<number, number>();
   // Chrome restricts storage to trusted extension contexts. Firefox lacks this
   // API; content code still never reads storage or receives credentials.
   void browser.storage.local
@@ -137,21 +157,32 @@ export default defineBackground(() => {
         .map((tab) => refresh(tab.id!).catch(() => undefined)),
     );
   };
-  const analyze = async (tabId: number, automatic = false) => {
-    const snapshot = snapshotSchema.parse(await send<Snapshot>(tabId, "snapshot"));
+  const analyze = async (tabId: number, mode: "manual" | "auto" | "wall" = "manual") => {
+    const automatic = mode !== "manual";
+    const full = snapshotSchema.parse(await send<Snapshot>(tabId, "snapshot"));
+    // A late wall is reviewed alone and appended; existing rules are untouched.
+    const snapshot: Snapshot =
+      mode === "wall"
+        ? { ...full, candidates: full.candidates.filter((c) => c.selector === ADWALL_SELECTOR) }
+        : full;
+    if (mode === "wall" && !snapshot.candidates.length) return;
     const existing = jobs.get(snapshot.context.key);
     if (existing) {
       await existing;
       await refresh(tabId);
       return;
     }
-    const attemptKey = attemptKeyFor(snapshot.context.key);
+    const attemptKey = (mode === "wall" ? wallAttemptKeyFor : attemptKeyFor)(snapshot.context.key);
     let started = false;
     const task = (async () => {
       const config = await settings();
       const before = await profile(snapshot.context);
       const attempt = (await browser.storage.local.get(attemptKey))[attemptKey];
-      if (automatic && !shouldAutoAnalyze(config, before, !!attempt)) return;
+      if (
+        automatic &&
+        !(mode === "wall" ? shouldAutoAnalyzeWall : shouldAutoAnalyze)(config, before, !!attempt)
+      )
+        return;
       if (!config.apiKey)
         throw new Error(`Add your ${providerKeyLabel(config.provider)} API key first.`);
       if (!config.enabled) throw new Error("Enable Unclutter before analyzing.");
@@ -171,10 +202,13 @@ export default defineBackground(() => {
       const latest = await profile(snapshot.context);
       if (JSON.stringify(latest) !== JSON.stringify(before))
         throw new Error("Rules changed during analysis. Your edits were kept; retry if needed.");
-      // Preserve individual keep-visible choices when re-evaluating a template.
-      for (const rule of rules)
-        if (before?.rules.some((old) => old.selector === rule.selector && !old.enabled))
-          rule.enabled = false;
+      if (mode === "wall") {
+        // The kept attempt record stops repeat reviews when Jev declines.
+        if (!before || !rules.length) return;
+        const next: Profile = { ...before, rules: rules.reduce(addRule, before.rules) };
+        await browser.storage.local.set({ [profileKey(next.key)]: next });
+        return;
+      }
       const next: Profile = {
         ...snapshot.context,
         enabled: before?.enabled ?? true,
@@ -182,7 +216,8 @@ export default defineBackground(() => {
         analysisVersion: ANALYSIS_VERSION,
         analyzedAt: Date.now(),
         candidateCount: snapshot.candidates.length,
-        rules,
+        // Keep-visible choices and picker rules survive re-analysis.
+        rules: mergeRules(before?.rules ?? [], rules),
       };
       await browser.storage.local.set({ [profileKey(next.key)]: next });
       await browser.storage.local.remove(attemptKey);
@@ -193,7 +228,11 @@ export default defineBackground(() => {
     } catch (error) {
       const message = error instanceof Error ? error.message : "Analysis failed.";
       tabErrors.set(tabId, message);
-      await browser.storage.local.set({ [attemptKey]: { startedAt: Date.now(), error: message } });
+      // Only a request that actually started counts as an attempt.
+      if (started)
+        await browser.storage.local.set({
+          [attemptKey]: { startedAt: Date.now(), error: message },
+        });
       throw error;
     } finally {
       jobs.delete(snapshot.context.key);
@@ -215,11 +254,13 @@ export default defineBackground(() => {
     })().catch(() => undefined);
   });
   browser.tabs.onRemoved.addListener((tabId) => {
+    picking.delete(tabId);
     tabJobs.delete(tabId);
     tabErrors.delete(tabId);
   });
   browser.tabs.onUpdated.addListener((tabId, change) => {
     if (change.status === "loading") {
+      picking.delete(tabId);
       tabErrors.delete(tabId);
       void badge(tabId).catch(() => undefined);
     }
@@ -239,7 +280,38 @@ export default defineBackground(() => {
         )
           throw new Error("Invalid page context.");
         if (message.type === "visit") {
-          await analyze(sender.tab.id, true);
+          await analyze(sender.tab.id, message.reason === "wall" ? "wall" : "auto");
+          return null;
+        }
+        if (message.type === "pickEnd") {
+          picking.delete(sender.tab.id);
+          return null;
+        }
+        if (message.type === "picked") {
+          const armed = picking.get(sender.tab.id);
+          if (!armed || Date.now() - armed > PICK_SESSION_MS)
+            throw new Error("Picker session expired. Start it again from the popup.");
+          if (jobs.has(message.context.key))
+            throw new Error("Analysis in progress. Try again in a moment.");
+          const before = await profile(message.context);
+          if (before && !before.enabled) throw new Error("Resume this page type first.");
+          const rule = { selector: message.selector, category: "manual" as const, enabled: true };
+          // analysisVersion 0 = never AI-analyzed: Analyze (manual or automatic)
+          // still runs later and keeps these rules.
+          const next: Profile = before
+            ? { ...before, rules: addRule(before.rules, rule) }
+            : {
+                ...message.context,
+                enabled: true,
+                version: POLICY_VERSION,
+                analysisVersion: 0,
+                analyzedAt: Date.now(),
+                candidateCount: 0,
+                rules: [rule],
+              };
+          await browser.storage.local.set({ [profileKey(next.key)]: next });
+          picking.set(sender.tab.id, Date.now());
+          await broadcast();
           return null;
         }
         const config = await settings();
@@ -305,6 +377,12 @@ export default defineBackground(() => {
       }
       if (message.type === "analyze") {
         await analyze(message.tabId);
+        return null;
+      }
+      if (message.type === "pick") {
+        if (!(await settings()).enabled) throw new Error("Enable Unclutter first.");
+        await send<null>(message.tabId, "pick");
+        picking.set(message.tabId, Date.now());
         return null;
       }
       const { context } = locationSchema.parse(await send<PageLocation>(message.tabId, "location"));

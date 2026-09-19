@@ -15,6 +15,7 @@ const get = <T extends HTMLElement>(id: string) => {
 };
 const analyze = get<HTMLButtonElement>("analyze");
 const toggle = get<HTMLButtonElement>("toggle");
+const pick = get<HTMLButtonElement>("pick");
 const global = get<HTMLInputElement>("global");
 const mode = get<HTMLSelectElement>("analysis-mode");
 const provider = get<HTMLSelectElement>("provider");
@@ -41,7 +42,13 @@ function error(error: unknown) {
 function render() {
   const busy = working || current?.busy;
   analyze.disabled = !current || !hasKey || !global.checked || !!busy;
-  analyze.textContent = busy ? "Analyzing…" : current?.profile ? "Re-analyze" : "Analyze page";
+  // analysisVersion 0 = picker-only profile that Jev has not reviewed yet.
+  analyze.textContent = busy
+    ? "Analyzing…"
+    : current?.profile?.analysisVersion
+      ? "Re-analyze"
+      : "Analyze page";
+  pick.disabled = !current || !global.checked || !!busy || current.profile?.enabled === false;
   toggle.hidden = !current?.profile;
   toggle.disabled = !!busy || !global.checked;
   toggle.textContent = current?.profile?.enabled ? "Pause" : "Resume";
@@ -77,9 +84,11 @@ function render() {
     : paused
       ? "Paused"
       : profile
-        ? profile.analysisVersion < ANALYSIS_VERSION
-          ? "Update available"
-          : "Saved template"
+        ? !profile.analysisVersion
+          ? "Manual rules"
+          : profile.analysisVersion < ANALYSIS_VERSION
+            ? "Update available"
+            : "Saved template"
         : "Not analyzed";
   status.className = `badge ${busy ? "busy" : profile && !paused ? "active" : ""}`;
   get("rules-section").hidden = !profile;
@@ -186,6 +195,11 @@ mode.addEventListener("change", () => void act({ type: "mode", mode: mode.value 
 provider.addEventListener(
   "change",
   () => void act({ type: "provider", provider: resolveProvider(provider.value) }),
+);
+// The popup closes so the page can be clicked; the picker runs in the tab.
+pick.addEventListener(
+  "click",
+  () => void act({ type: "pick", tabId }).then((started) => started && window.close()),
 );
 get("forget").addEventListener("click", () => void act({ type: "forget", tabId }));
 get("remove-key").addEventListener("click", () => void act({ type: "removeKey" }));

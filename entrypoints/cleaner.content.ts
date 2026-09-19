@@ -1,7 +1,15 @@
 import { browser } from "wxt/browser";
-import { collectCandidates, createCleaner } from "../lib/dom";
+import { collectCandidates, createCleaner, matchingElements } from "../lib/dom";
 import { pageContext } from "../lib/page-context";
-import { ANALYSIS_VERSION, unwrap, type PageState, type Profile, type Reply } from "../lib/model";
+import { startPicker } from "../lib/picker";
+import {
+  ADWALL_SELECTOR,
+  ANALYSIS_VERSION,
+  unwrap,
+  type PageState,
+  type Profile,
+  type Reply,
+} from "../lib/model";
 
 export default defineContentScript({
   matches: ["http://*/*", "https://*/*"],
@@ -36,8 +44,9 @@ export default defineContentScript({
       if (autoRequested.has(key) || autoPendingKey === key) return;
       clearTimeout(autoTimer);
       autoPendingKey = key;
-      // Let client-rendered banners/ads mount; DOM mutation never schedules
-      // additional paid calls. The background also persists attempt deduplication.
+      // Let client-rendered banners/ads mount. DOM mutation never schedules a
+      // full analysis (see requestWall for the one bounded exception). The
+      // background also persists attempt deduplication.
       autoTimer = ctx.setTimeout(() => {
         autoPendingKey = null;
         if (
@@ -53,6 +62,52 @@ export default defineContentScript({
           .sendMessage({ type: "visit", context: state.context })
           .catch(() => undefined);
       }, 1500);
+    };
+    // Adblock walls mount seconds after the template was analyzed. The first one
+    // seen on a template without a wall rule gets a single-question review; the
+    // background persists that attempt, so this is at most one paid call per
+    // template, and only in automatic mode.
+    const wallRequested = new Set<string>();
+    let wallDeadline = Date.now() + 60_000;
+    const requestWall = () => {
+      const { profile, context } = state;
+      if (
+        !autoEnabled ||
+        !state.enabled ||
+        document.visibilityState !== "visible" ||
+        !profile?.enabled ||
+        profile.analysisVersion < ANALYSIS_VERSION ||
+        profile.rules.some((rule) => rule.selector === ADWALL_SELECTOR) ||
+        wallRequested.has(context.key) ||
+        Date.now() > wallDeadline ||
+        !matchingElements(document, ADWALL_SELECTOR).length
+      )
+        return;
+      wallRequested.add(context.key);
+      void browser.runtime
+        .sendMessage({ type: "visit", context, reason: "wall" })
+        .catch(() => undefined);
+    };
+    let stopPicker: (() => void) | undefined;
+    const pick = () => {
+      stopPicker?.();
+      stopPicker = startPicker(document, {
+        onPick: async ({ selector }) => {
+          unwrap(
+            (await browser.runtime.sendMessage({
+              type: "picked",
+              context: pageContext(document, location.href),
+              selector,
+            })) as Reply<null>,
+          );
+        },
+        onEnd: () => {
+          stopPicker = undefined;
+          void browser.runtime
+            .sendMessage({ type: "pickEnd", context: pageContext(document, location.href) })
+            .catch(() => undefined);
+        },
+      });
     };
     const activeRules = () => (state.enabled && state.profile?.enabled ? state.profile.rules : []);
     const sync = async () => {
@@ -79,6 +134,7 @@ export default defineContentScript({
       // Update badge with actual match count, not count of stored selectors.
       await browser.runtime.sendMessage({ type: "sync", context, hiddenCount: state.hiddenCount });
       requestAuto();
+      requestWall();
       return state;
     };
     const safelySync = () =>
@@ -93,6 +149,7 @@ export default defineContentScript({
       if (!synced || context.key !== state.context.key || lastUrl !== location.href)
         return safelySync();
       const count = cleaner.apply(activeRules());
+      requestWall();
       if (count === state.hiddenCount) return;
       state.hiddenCount = count;
       void browser.runtime
@@ -128,6 +185,8 @@ export default defineContentScript({
       autoPendingKey = null;
       revision++;
       synced = false;
+      wallDeadline = Date.now() + 60_000;
+      stopPicker?.();
       cleaner.restore();
       state.hiddenCount = 0;
       schedule();
@@ -146,6 +205,10 @@ export default defineContentScript({
           url: location.href.slice(0, 4000),
         };
         if (message.type === "location") return place;
+        if (message.type === "pick") {
+          pick();
+          return null;
+        }
         if (message.type === "snapshot")
           return { ...place, candidates: collectCandidates(document) };
         throw new Error("Unknown page request.");
@@ -162,6 +225,7 @@ export default defineContentScript({
       clearTimeout(timeout);
       clearTimeout(autoTimer);
       observer.disconnect();
+      stopPicker?.();
       cleaner.restore();
       browser.runtime.onMessage.removeListener(listener);
     });

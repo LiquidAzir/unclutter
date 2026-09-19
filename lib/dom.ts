@@ -1,4 +1,6 @@
-import type { Candidate, Rule } from "./model";
+import { ADWALL_SELECTOR, type Candidate, type Rule } from "./model";
+
+export { ADWALL_SELECTOR };
 
 const structural = 'html,body,main,article,nav,[role="main"],[role="navigation"]';
 const sensitive =
@@ -9,10 +11,6 @@ const clutter =
 // Stable vendor prefixes survive per-session numeric IDs. BBC's public ad
 // bootstrap uses Sourcepoint (cdn.privacy-mgmt.com) and ngasCookiePrompt.
 const consentPrefixes = ["sp_message_container_", "sp_message_iframe_"];
-// Anti-adblock walls (Admiral, Funding Choices, ...) ship per-load randomized
-// class names, so no stored CSS selector survives a reload. A saved rule keeps
-// this token instead and the wall is re-detected structurally on every apply.
-export const ADWALL_SELECTOR = "@adblock-wall";
 const wallText = /ad[\s-]?block|allow(?:ing)? ads|whitelist(?:ing)? (?:us|our site|this site)/i;
 const stable = (value: string) =>
   value.length >= 3 &&
@@ -91,15 +89,19 @@ export function isProtected(el: Element): boolean {
   );
 }
 
+const ordinary =
+  /^[a-z][a-z0-9-]*(?:\[data-(?:testid|component|test|qa)="[\w-]{3,89}"\]|#[\w-]{3,89}|\.[\w-]{3,89})$/;
+const consentPrefix = /^(?:div|iframe)\[id\^="(sp_message_container_|sp_message_iframe_)"\]$/;
+// The only selector shapes ever stored or applied, whatever their source.
+export const isAllowedSelector = (selector: string) =>
+  selector === ADWALL_SELECTOR || ordinary.test(selector) || consentPrefix.test(selector);
+
 export function matchingElements(doc: Document, selector: string): Element[] {
   if (selector === ADWALL_SELECTOR) {
     const walls = adblockWalls(doc);
     return walls.some(isProtected) ? [] : walls;
   }
-  const ordinary =
-    /^[a-z][a-z0-9-]*(?:\[data-(?:testid|component|test|qa)="[\w-]{3,89}"\]|#[\w-]{3,89}|\.[\w-]{3,89})$/;
-  const consentPrefix = /^(?:div|iframe)\[id\^="(sp_message_container_|sp_message_iframe_)"\]$/;
-  if (!ordinary.test(selector) && !consentPrefix.test(selector)) return [];
+  if (!isAllowedSelector(selector)) return [];
   try {
     const elements = [...doc.querySelectorAll(selector)];
     if (elements.length > 20 || elements.some(isProtected)) return [];
@@ -109,7 +111,7 @@ export function matchingElements(doc: Document, selector: string): Element[] {
   }
 }
 
-function selectorFor(el: Element, doc: Document): string | null {
+export function selectorFor(el: Element, doc: Document): string | null {
   const tag = el.tagName.toLowerCase();
   const options: string[] = [];
   if (isAdblockWall(el)) options.push(ADWALL_SELECTOR);
