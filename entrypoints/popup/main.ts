@@ -49,7 +49,7 @@ function render() {
   provider.disabled = working;
   get<HTMLInputElement>("api-key").placeholder = `Paste ${providerKeyLabel(selectedProvider)} key`;
   get("key-status").textContent = hasKey
-    ? `${selectedProvider === "typesafe" ? "TypeSafe" : "Vercel"} · Key saved`
+    ? `${selectedProvider === "typesafe" ? "TypeSafe" : "Vercel"} · Key saved ✓`
     : "API key required";
   get("disclosure").textContent =
     `Analyze sends up to 60 element descriptions to ${providerLabel(selectedProvider)}. Main article text and form values are excluded; snippets may still contain personal data.`;
@@ -155,14 +155,16 @@ async function load() {
   )
     poll = setTimeout(() => void load().catch(error), 900);
 }
-async function act(message: object) {
-  if (working) return;
+async function act(message: object): Promise<boolean> {
+  if (working) return false;
+  let done = false;
   working = true;
   errorBox.hidden = true;
   get("notice").hidden = true;
   render();
   try {
     await request(message);
+    done = true;
     await load();
   } catch (err) {
     provider.value = savedProvider;
@@ -171,6 +173,7 @@ async function act(message: object) {
     working = false;
     render();
   }
+  return done;
 }
 
 analyze.addEventListener("click", () => void act({ type: "analyze", tabId }));
@@ -195,13 +198,12 @@ get("key-form").addEventListener("submit", (event) => {
     return;
   }
   void (async () => {
-    await act({ type: "saveKey", key, provider: resolveProvider(provider.value) });
+    // An unrelated page error must not hide whether the key itself was saved.
+    if (!(await act({ type: "saveKey", key, provider: resolveProvider(provider.value) }))) return;
     input.value = "";
-    if (errorBox.hidden) {
-      get<HTMLDetailsElement>("connection").open = false;
-      get("notice").textContent = "API key saved. Analyze a page to verify access.";
-      get("notice").hidden = false;
-    }
+    get<HTMLDetailsElement>("connection").open = false;
+    get("notice").textContent = "API key saved. Analyze a page to verify access.";
+    get("notice").hidden = false;
   })();
 });
 void (async () => {

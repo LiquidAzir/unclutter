@@ -43,6 +43,15 @@ const snapshot: Snapshot = {
       position: "static",
       count: 1,
     },
+    {
+      id: "e4",
+      selector: "@adblock-wall",
+      tag: "div",
+      signals: "Adblock wall overlay asking the reader to allow ads or disable an ad blocker.",
+      text: "Support trusted news. Please consider supporting us by disabling your adblocker or subscribing. Allow Ads Subscribe",
+      position: "fixed",
+      count: 1,
+    },
   ],
 };
 const start = performance.now();
@@ -59,6 +68,8 @@ if (
   throw new Error("Cookie dialog was not selected.");
 if (!rules.some((rule) => rule.selector === 'div[data-testid="ad-unit"]'))
   throw new Error("Empty ad wrapper was not selected.");
+if (!rules.some((rule) => rule.category === "adwall" && rule.selector === "@adblock-wall"))
+  throw new Error("Adblock wall was not selected.");
 console.log(
-  `PASS: live Jev via ${providerLabel(provider)} selected ad, cookie dialog and empty ad wrapper; kept editorial context (${Math.round(performance.now() - start)} ms).`,
+  `PASS: live Jev via ${providerLabel(provider)} selected ad, cookie dialog, adblock wall and empty ad wrapper; kept editorial context (${Math.round(performance.now() - start)} ms).`,
 );

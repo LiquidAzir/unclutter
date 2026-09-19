@@ -15,6 +15,8 @@ export default defineContentScript({
       hiddenCount: 0,
     };
     let revision = 0;
+    let synced = false;
+    let pendingSince = 0;
     let timeout: number | undefined;
     let lastUrl = location.href;
     let autoTimer: number | undefined;
@@ -52,8 +54,10 @@ export default defineContentScript({
           .catch(() => undefined);
       }, 1500);
     };
+    const activeRules = () => (state.enabled && state.profile?.enabled ? state.profile.rules : []);
     const sync = async () => {
       const version = ++revision;
+      synced = false;
       const context = pageContext(document, location.href);
       if (context.key !== state.context.key || lastUrl !== location.href) {
         cleaner.restore();
@@ -70,9 +74,8 @@ export default defineContentScript({
       if (version !== revision || ctx.isInvalid) return state;
       autoEnabled = result.autoEnabled;
       state = { context, ...result, hiddenCount: 0 };
-      state.hiddenCount = cleaner.apply(
-        state.enabled && state.profile?.enabled ? state.profile.rules : [],
-      );
+      state.hiddenCount = cleaner.apply(activeRules());
+      synced = true;
       // Update badge with actual match count, not count of stored selectors.
       await browser.runtime.sendMessage({ type: "sync", context, hiddenCount: state.hiddenCount });
       requestAuto();
@@ -82,9 +85,33 @@ export default defineContentScript({
       void sync().catch(() => {
         cleaner.restore();
       });
+    // DOM churn re-applies the cached rules locally. The background is only
+    // involved when the template changed or the badge count moved; profile edits
+    // arrive through its "refresh" broadcast.
+    const reapply = () => {
+      const context = pageContext(document, location.href);
+      if (!synced || context.key !== state.context.key || lastUrl !== location.href)
+        return safelySync();
+      const count = cleaner.apply(activeRules());
+      if (count === state.hiddenCount) return;
+      state.hiddenCount = count;
+      void browser.runtime
+        .sendMessage({ type: "sync", context, hiddenCount: count })
+        .catch(() => undefined);
+    };
+    // Debounced, but never starved: pages that mutate continuously (tickers,
+    // carousels, ad refreshes) still get late banners hidden within a second.
     const schedule = () => {
+      const now = Date.now();
+      pendingSince ||= now;
       clearTimeout(timeout);
-      timeout = ctx.setTimeout(safelySync, 180);
+      timeout = ctx.setTimeout(
+        () => {
+          pendingSince = 0;
+          reapply();
+        },
+        Math.max(0, Math.min(180, pendingSince + 1000 - now)),
+      );
     };
     const observer = new MutationObserver(schedule);
     observer.observe(document.documentElement, {
@@ -100,6 +127,7 @@ export default defineContentScript({
       clearTimeout(autoTimer);
       autoPendingKey = null;
       revision++;
+      synced = false;
       cleaner.restore();
       state.hiddenCount = 0;
       schedule();
@@ -112,12 +140,14 @@ export default defineContentScript({
       if (sender.id !== browser.runtime.id) return;
       const respond = async () => {
         if (message.type === "refresh" || message.type === "state") return sync();
+        // Only compared for equality; very long tracking URLs must not fail validation.
+        const place = {
+          context: pageContext(document, location.href),
+          url: location.href.slice(0, 4000),
+        };
+        if (message.type === "location") return place;
         if (message.type === "snapshot")
-          return {
-            context: pageContext(document, location.href),
-            candidates: collectCandidates(document),
-            url: location.href,
-          };
+          return { ...place, candidates: collectCandidates(document) };
         throw new Error("Unknown page request.");
       };
       void respond().then(

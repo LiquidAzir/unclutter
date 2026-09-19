@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  CHUNK_SIZE,
   ENDPOINT,
+  GATEWAY_MODEL,
   TYPESAFE_ENDPOINT,
   evaluate,
   evaluationCall,
@@ -62,19 +64,107 @@ test("TypeSafe construction uses System One, Bearer and jev-latest only", () => 
   assert.ok(call.init.signal instanceof AbortSignal);
 });
 
-test("Gateway construction retains v4 headers, default route and no TypeSafe model field", () => {
+test("Gateway construction uses the documented /v1/evaluate API with the model in the body", () => {
   const call = evaluationCall(snapshot, "synthetic-test-key");
   assert.equal(call.url, ENDPOINT);
+  assert.equal(call.url, "https://ai-gateway.vercel.sh/v1/evaluate");
   assert.deepEqual(call.init.headers, {
     Authorization: "Bearer synthetic-test-key",
     "Content-Type": "application/json",
-    "ai-gateway-protocol-version": "0.0.1",
-    "ai-gateway-auth-method": "api-key",
-    "ai-evaluation-model-specification-version": "4",
-    "ai-model-id": "typesafe-ai/jev",
   });
-  assert.deepEqual(JSON.parse(String(call.init.body)), evaluationRequest(snapshot));
-  assert.equal(JSON.parse(String(call.init.body)).model, undefined);
+  assert.deepEqual(JSON.parse(String(call.init.body)), {
+    ...evaluationRequest(snapshot),
+    model: GATEWAY_MODEL,
+  });
+  assert.equal(GATEWAY_MODEL, "typesafe-ai/jev");
+});
+
+test("large snapshots are split into bounded parallel requests and merged in order", async (t) => {
+  const candidates = Array.from({ length: CHUNK_SIZE * 2 + 3 }, (_, i) => ({
+    ...snapshot.candidates[0]!,
+    id: `e${i}`,
+    selector: `div.ad-slot${i}`,
+  }));
+  const sizes: number[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    const ids = Object.keys(body.questions);
+    sizes.push(ids.length);
+    assert.deepEqual(
+      body.state.elements.map((el: { id: string }) => el.id),
+      ids,
+    );
+    return Response.json({
+      answers: Object.fromEntries(
+        ids.map((id) => [id, { type: "choice", choice: "ad", probabilities: { ad: 0.97 } }]),
+      ),
+    });
+  });
+  const rules = await evaluate({ ...snapshot, candidates }, "synthetic-test-key");
+  assert.deepEqual(sizes, [CHUNK_SIZE, CHUNK_SIZE, 3]);
+  assert.deepEqual(
+    rules.map((rule) => rule.selector),
+    candidates.map((c) => c.selector),
+  );
+  // One failed chunk rejects the whole analysis; nothing partial is saved.
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () =>
+    ++calls === 2 ? new Response("", { status: 500 }) : Response.json({ answers: {} }),
+  );
+  await assert.rejects(evaluate({ ...snapshot, candidates }, "synthetic-test-key"));
+});
+
+test("probability split across clutter categories still hides; keep-leaning answers do not", () => {
+  const answer = (probabilities: Record<string, number>) => ({
+    answers: { e0: { type: "choice", choice: "ad", probabilities } },
+  });
+  assert.equal(
+    rulesFromAnswers(answer({ ad: 0.55, promotion: 0.4, keep: 0.05 }), snapshot.candidates).length,
+    1,
+  );
+  assert.deepEqual(
+    rulesFromAnswers(
+      answer({ ad: 0.55, promotion: 0.2, keep: 0.15, uncertain: 0.1 }),
+      snapshot.candidates,
+    ),
+    [],
+  );
+});
+
+test("provider JSON error messages are surfaced, bounded and key-free; network failures are explained", async (t) => {
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json(
+      { error: { message: `Insufficient credits for synthetic-test-key ${"x".repeat(500)}` } },
+      { status: 402 },
+    ),
+  );
+  await assert.rejects(evaluate(snapshot, "synthetic-test-key"), (error: Error) => {
+    assert.match(error.message, /HTTP 402\. Check Gateway credits and model access\./);
+    assert.match(error.message, /Provider said: .Insufficient credits for \[key\]/);
+    assert.ok(!error.message.includes("synthetic-test-key"));
+    assert.ok(error.message.length < 320);
+    return true;
+  });
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ detail: { message: "Must supply an API key!" } }, { status: 403 }),
+  );
+  await assert.rejects(
+    evaluate(snapshot, "synthetic-test-key", "typesafe"),
+    /Must supply an API key/,
+  );
+  t.mock.method(globalThis, "fetch", async () => {
+    throw new TypeError("Failed to fetch");
+  });
+  await assert.rejects(
+    evaluate(snapshot, "synthetic-test-key"),
+    /Could not reach Vercel AI Gateway/,
+  );
+  t.mock.method(globalThis, "fetch", async () => {
+    throw new DOMException("timed out", "TimeoutError");
+  });
+  await assert.rejects(evaluate(snapshot, "synthetic-test-key"), /timed out after 25 s/);
+  t.mock.method(globalThis, "fetch", async () => new Response("<html>", { status: 200 }));
+  await assert.rejects(evaluate(snapshot, "synthetic-test-key"), /unreadable response/);
 });
 
 test("stored provider resolution defaults missing/unknown values to Gateway", () => {
@@ -101,7 +191,6 @@ test("evaluate actually POSTs to TypeSafe and parses Choice payload into rules",
     assert.equal(url, "https://api.typesafe.ai/v1/systemone");
     assert.equal(init.method, "POST");
     assert.equal(new Headers(init.headers).get("Authorization"), "Bearer synthetic-test-key");
-    assert.equal(new Headers(init.headers).has("ai-model-id"), false);
     assert.equal(JSON.parse(String(init.body)).model, "jev-latest");
     return Response.json(result());
   });

@@ -9,6 +9,11 @@ const clutter =
 // Stable vendor prefixes survive per-session numeric IDs. BBC's public ad
 // bootstrap uses Sourcepoint (cdn.privacy-mgmt.com) and ngasCookiePrompt.
 const consentPrefixes = ["sp_message_container_", "sp_message_iframe_"];
+// Anti-adblock walls (Admiral, Funding Choices, ...) ship per-load randomized
+// class names, so no stored CSS selector survives a reload. A saved rule keeps
+// this token instead and the wall is re-detected structurally on every apply.
+export const ADWALL_SELECTOR = "@adblock-wall";
+const wallText = /ad[\s-]?block|allow(?:ing)? ads|whitelist(?:ing)? (?:us|our site|this site)/i;
 const stable = (value: string) =>
   value.length >= 3 &&
   value.length < 90 &&
@@ -30,18 +35,56 @@ export function isCookieNotice(el: Element): boolean {
   );
 }
 
+// An overlay (not page flow) whose short copy asks the reader to allow ads or
+// disable an ad blocker. Subscription/login gates stay protected below.
+export function isAdblockWall(el: Element): boolean {
+  if (el.matches(structural)) return false;
+  const text = el.textContent ?? "";
+  if (text.length > 3000 || !wallText.test(text)) return false;
+  if (el.matches('[role="dialog"],[aria-modal="true"]')) return true;
+  const style = el.ownerDocument.defaultView?.getComputedStyle(el);
+  return (
+    style?.position === "fixed" || (style?.position === "absolute" && Number(style.zIndex) >= 1000)
+  );
+}
+
+export function adblockWalls(doc: Document): Element[] {
+  const walls = new Set<Element>();
+  const walker = doc.createTreeWalker(doc.documentElement, 4 /* NodeFilter.SHOW_TEXT */);
+  let node = walker.nextNode();
+  for (let seen = 0; node && seen < 30_000 && walls.size < 3; seen++, node = walker.nextNode()) {
+    const parent = node.parentElement;
+    if (
+      !parent ||
+      !wallText.test(node.textContent ?? "") ||
+      parent.closest("script,style,noscript,template")
+    )
+      continue;
+    // Outermost qualifying ancestor: the whole wall, not its inner card.
+    let root: Element | null = null;
+    for (let el: Element | null = parent; el && el !== doc.body; el = el.parentElement)
+      if (isAdblockWall(el)) root = el;
+    if (root) walls.add(root);
+  }
+  return [...walls];
+}
+
 export function isProtected(el: Element): boolean {
   const cookie = isCookieNotice(el);
-  // Cookie controls may contain headings/checkbox forms. Never weaken core
-  // content, credential, payment, authentication or native-modal protections.
-  const selector = cookie ? `${structural},${sensitive},dialog` : protectedSelector;
+  const wall = !cookie && isAdblockWall(el);
+  // Cookie controls and adblock walls may contain headings/checkbox forms. Never
+  // weaken core content, credential, payment, authentication or native-modal
+  // protections.
+  const selector = cookie || wall ? `${structural},${sensitive},dialog` : protectedSelector;
   if (el.matches(selector) || el.querySelector(selector)) return true;
-  if (el.closest('[contenteditable="true"]') || (!cookie && el.closest("form"))) return true;
+  if (el.closest('[contenteditable="true"]') || (!cookie && !wall && el.closest("form")))
+    return true;
   if (/paywall|sign[-_ ]?in|log[-_ ]?in|captcha|checkout|payment/i.test(identity(el))) return true;
   const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
   if (/sign in to continue|subscribe to (?:read|continue)|verify you are human/i.test(text))
     return true;
   if (cookie) return text.length > 20_000;
+  if (wall) return false;
   return (
     text.length > 2000 ||
     [...el.querySelectorAll("p")].some((p) => (p.textContent?.length ?? 0) > 600)
@@ -49,6 +92,10 @@ export function isProtected(el: Element): boolean {
 }
 
 export function matchingElements(doc: Document, selector: string): Element[] {
+  if (selector === ADWALL_SELECTOR) {
+    const walls = adblockWalls(doc);
+    return walls.some(isProtected) ? [] : walls;
+  }
   const ordinary =
     /^[a-z][a-z0-9-]*(?:\[data-(?:testid|component|test|qa)="[\w-]{3,89}"\]|#[\w-]{3,89}|\.[\w-]{3,89})$/;
   const consentPrefix = /^(?:div|iframe)\[id\^="(sp_message_container_|sp_message_iframe_)"\]$/;
@@ -65,6 +112,7 @@ export function matchingElements(doc: Document, selector: string): Element[] {
 function selectorFor(el: Element, doc: Document): string | null {
   const tag = el.tagName.toLowerCase();
   const options: string[] = [];
+  if (isAdblockWall(el)) options.push(ADWALL_SELECTOR);
   const prefix = consentPrefixes.find((value) => el.id.startsWith(value));
   if (prefix && ["div", "iframe"].includes(tag)) options.push(`${tag}[id^="${prefix}"]`);
   for (const attr of ["data-testid", "data-component", "data-test", "data-qa"]) {
@@ -93,8 +141,10 @@ export function collectCandidates(doc: Document): Candidate[] {
       '[role="dialog"],[aria-modal="true"],[id^="sp_message_"],[id*="cookie" i],[id*="consent" i],#onetrust-banner-sdk,#didomi-host',
     ),
   ].slice(0, 100);
+  const walls = adblockWalls(doc);
   const elements = [
     ...new Set([
+      ...walls,
       ...priority,
       ...[...doc.querySelectorAll('aside,section,div,[role="dialog"],iframe')].slice(0, 6000),
     ]),
@@ -103,11 +153,15 @@ export function collectCandidates(doc: Document): Candidate[] {
   const output: Candidate[] = [];
   for (const el of elements) {
     if (output.length >= 60) break;
+    // Inner parts of a wall only carry randomized, non-reusable selectors.
+    if (walls.some((wall) => wall !== el && wall.contains(el))) continue;
     const cookie = isCookieNotice(el);
-    const signals = `${cookie ? "Cookie consent overlay. Hide visually only; do not accept or reject consent. " : ""}${identity(el)} ${el.getAttribute("role") ?? ""}`;
+    const wall = walls.includes(el);
+    const signals = `${cookie ? "Cookie consent overlay. Hide visually only; do not accept or reject consent. " : ""}${wall ? "Adblock wall overlay asking the reader to allow ads or disable an ad blocker. " : ""}${identity(el)} ${el.getAttribute("role") ?? ""}`;
     const position = doc.defaultView?.getComputedStyle(el).position ?? "static";
     if (
       !cookie &&
+      !wall &&
       !clutter.test(signals) &&
       !el.matches('aside,[role="dialog"],iframe') &&
       !["fixed", "sticky"].includes(position)
@@ -124,7 +178,7 @@ export function collectCandidates(doc: Document): Candidate[] {
     output.push({
       id: `e${output.length}`,
       selector,
-      tag: el.tagName.toLowerCase(),
+      tag: el.tagName.toLowerCase().slice(0, 30),
       signals: redact(signals).slice(0, 300),
       text: redact((copy.textContent ?? "").replace(/\s+/g, " ").trim()).slice(0, 450),
       position,
@@ -224,7 +278,10 @@ export function createCleaner(doc: Document) {
     const contains = (el: Element) =>
       [...next].some((hidden) => hidden === el || hidden.contains(el));
     const overlay = roots.some(
-      (el) => isCookieNotice(el) || doc.defaultView?.getComputedStyle(el).position === "fixed",
+      (el) =>
+        isCookieNotice(el) ||
+        isAdblockWall(el) ||
+        doc.defaultView?.getComputedStyle(el).position === "fixed",
     );
     // Never unlock behind an unrelated visible modal (e.g. login or payment).
     const otherModal = [

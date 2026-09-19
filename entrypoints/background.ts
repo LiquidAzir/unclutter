@@ -4,6 +4,7 @@ import { evaluate } from "../lib/jev";
 import { providers, providerKeyLabel, resolveProvider } from "../lib/providers";
 import {
   contextSchema,
+  locationSchema,
   POLICY_VERSION,
   ANALYSIS_VERSION,
   shouldAutoAnalyze,
@@ -11,6 +12,7 @@ import {
   snapshotSchema,
   unwrap,
   type PageContext,
+  type PageLocation,
   type PageState,
   type Profile,
   type Reply,
@@ -49,6 +51,7 @@ const pageMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("visit"), context: contextSchema }),
 ]);
 const profileKey = (key: string) => `profile:${key}`;
+const attemptKeyFor = (key: string) => `auto:${key}:a${ANALYSIS_VERSION}`;
 
 export default defineBackground(() => {
   const action = browser.action ?? browser.browserAction;
@@ -99,14 +102,31 @@ export default defineBackground(() => {
       action.setTitle({ tabId, title }),
     ]);
   };
+  // Tabs opened before install/reload have no content script (or an orphaned
+  // one). Attach it on demand instead of asking the user to refresh.
+  const inject = async (tabId: number) => {
+    await browser.scripting.executeScript({
+      target: { tabId },
+      files: ["/content-scripts/cleaner.js"],
+    });
+  };
   const send = async <T>(tabId: number, type: string): Promise<T> => {
+    const ask = async () =>
+      (await browser.tabs.sendMessage(tabId, { type }, { frameId: 0 })) as Reply<T>;
+    let reply: Reply<T>;
     try {
-      return unwrap((await browser.tabs.sendMessage(tabId, { type }, { frameId: 0 })) as Reply<T>);
+      reply = await ask();
     } catch {
-      throw new Error(
-        "Page unavailable. Refresh this tab after installing. Browser pages, stores, PDFs and file URLs are not supported.",
-      );
+      try {
+        await inject(tabId);
+        reply = await ask();
+      } catch {
+        throw new Error(
+          "Unclutter can't run on this page. Browser pages, extension stores, PDFs and file URLs are not supported.",
+        );
+      }
     }
+    return unwrap(reply);
   };
   const refresh = async (tabId: number) => send<PageState>(tabId, "refresh");
   const broadcast = async () => {
@@ -125,7 +145,8 @@ export default defineBackground(() => {
       await refresh(tabId);
       return;
     }
-    const attemptKey = `auto:${snapshot.context.key}:a${ANALYSIS_VERSION}`;
+    const attemptKey = attemptKeyFor(snapshot.context.key);
+    let started = false;
     const task = (async () => {
       const config = await settings();
       const before = await profile(snapshot.context);
@@ -134,6 +155,7 @@ export default defineBackground(() => {
       if (!config.apiKey)
         throw new Error(`Add your ${providerKeyLabel(config.provider)} API key first.`);
       if (!config.enabled) throw new Error("Enable Unclutter before analyzing.");
+      started = true;
       tabJobs.add(tabId);
       tabErrors.delete(tabId);
       // Persist BEFORE making a paid request: a failed call or worker restart
@@ -143,7 +165,7 @@ export default defineBackground(() => {
       const rules = await evaluate(snapshot, config.apiKey, config.provider);
       const latestConfig = await settings();
       if (!latestConfig.enabled || (automatic && latestConfig.mode !== "auto")) return;
-      const current = snapshotSchema.parse(await send<Snapshot>(tabId, "snapshot"));
+      const current = locationSchema.parse(await send<PageLocation>(tabId, "location"));
       if (current.url !== snapshot.url || current.context.key !== snapshot.context.key)
         throw new Error("Page changed during analysis. Result discarded.");
       const latest = await profile(snapshot.context);
@@ -176,11 +198,22 @@ export default defineBackground(() => {
     } finally {
       jobs.delete(snapshot.context.key);
       tabJobs.delete(tabId);
-      await broadcast();
-      if (tabErrors.has(tabId)) await badge(tabId, undefined, true);
+      // A skipped automatic visit changed nothing; do not wake every tab for it.
+      if (started) await broadcast();
+      if (tabErrors.has(tabId)) await badge(tabId, undefined, true).catch(() => undefined);
     }
   };
 
+  browser.runtime.onInstalled.addListener(() => {
+    void (async () => {
+      const tabs = await browser.tabs.query({ url: ["http://*/*", "https://*/*"] });
+      await Promise.all(
+        tabs
+          .filter((tab) => tab.id !== undefined && !tab.discarded)
+          .map((tab) => inject(tab.id!).catch(() => undefined)),
+      );
+    })().catch(() => undefined);
+  });
   browser.tabs.onRemoved.addListener((tabId) => {
     tabJobs.delete(tabId);
     tabErrors.delete(tabId);
@@ -260,7 +293,7 @@ export default defineBackground(() => {
       }
       if (message.type === "status") {
         const state = await send<PageState>(message.tabId, "state");
-        const attemptKey = `auto:${state.context.key}:a${ANALYSIS_VERSION}`;
+        const attemptKey = attemptKeyFor(state.context.key);
         const attempt = (await browser.storage.local.get(attemptKey))[attemptKey] as
           | { error?: string | null }
           | undefined;
@@ -274,10 +307,13 @@ export default defineBackground(() => {
         await analyze(message.tabId);
         return null;
       }
-      const snapshot = snapshotSchema.parse(await send<Snapshot>(message.tabId, "snapshot"));
-      const saved = await profile(snapshot.context);
+      const { context } = locationSchema.parse(await send<PageLocation>(message.tabId, "location"));
+      const saved = await profile(context);
       if (!saved) throw new Error("Analyze this page type first.");
-      if (message.type === "forget") await browser.storage.local.remove(profileKey(saved.key));
+      // Forgetting also clears the recorded attempt so a fresh analysis (manual
+      // or automatic) is possible and old failures stop showing.
+      if (message.type === "forget")
+        await browser.storage.local.remove([profileKey(saved.key), attemptKeyFor(saved.key)]);
       else {
         if (message.type === "toggle") saved.enabled = message.enabled;
         if (message.type === "rule") {

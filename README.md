@@ -116,11 +116,11 @@ bun run build
 1. Open `chrome://extensions` (or your Chromium browser's extensions page).
 2. Turn on **Developer mode**.
 3. Click **Load unpacked** and select `.output/chrome-mv3` inside the cloned repository.
-4. Pin Unclutter, refresh any already-open website, then open its popup.
+4. Pin Unclutter, then open its popup. Already-open websites are attached automatically (the `scripting` permission injects the content script on install/reload and on demand).
 5. Under **Connection**, choose **Vercel AI Gateway** or **TypeSafe AI**, paste the matching API key, and save it.
 6. Choose **Manual** (default) and click **Analyze page**, or select **On page visit**. Your selected provider must have credits / Jev access.
 
-After replacing unpacked builds, click **Reload** on the extension card and refresh website tabs. Existing keys/settings stay in place. V1 templates show **Update available**; **Re-analyze** once to include cookie dialogs, or automatic mode upgrades them once while preserving paused templates and keep-visible choices.
+After replacing unpacked builds, click **Reload** on the extension card. Existing keys/settings stay in place. Older templates show **Update available**; **Re-analyze** once to include cookie dialogs and adblock walls, or automatic mode upgrades them once while preserving paused templates and keep-visible choices.
 
 For Firefox 140+, run `bun run build:firefox`, open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select `.output/firefox-mv2/manifest.json`. Temporary add-ons disappear on Firefox restart; permanent Firefox distribution requires Mozilla signing. Chrome/Edge/Brave can use the Chromium build. Safari packaging is not included.
 
@@ -128,7 +128,7 @@ Bring your own [Vercel AI Gateway](https://vercel.com/ai-gateway) key or [TypeSa
 
 **One key is stored.** Switching the provider persists immediately and reuses that key for the next analysis; paste a matching key if the providers use different credentials. Saving a key saves the selected provider with it. Removing the key does not reset the provider. Existing installations without a provider setting default to Gateway. Saved templates remain usable offline regardless of provider.
 
-TypeSafe direct uses `POST https://api.typesafe.ai/v1/systemone`, Bearer authentication, and body model `jev-latest`. Gateway uses its evaluation-model v4 endpoint and `typesafe-ai/jev` headers. TypeSafe requests never carry Gateway protocol headers; Gateway requests never carry the TypeSafe model field.
+TypeSafe direct uses `POST https://api.typesafe.ai/v1/systemone`, Bearer authentication, and body model `jev-latest`. Gateway uses its documented `POST https://ai-gateway.vercel.sh/v1/evaluate` HTTP API with Bearer authentication and body model `typesafe-ai/jev`. Candidates are sent in parallel requests of up to 12 elements to stay inside Jev's context window; if any request fails, nothing is saved. Provider error messages (credits, model access, limits) are shown in the popup, bounded and with the key redacted.
 
 ## Behavior
 
@@ -137,12 +137,13 @@ TypeSafe direct uses `POST https://api.typesafe.ai/v1/systemone`, Bearer authent
 - Saved templates apply without further model requests, including zero-rule results. New analysis-rubric versions may refresh an enabled old template once in automatic mode; paused profiles and disabled rules are preserved.
 - Automatic attempts are deduplicated across tabs and persisted before the request. Failure/interruption does not trigger automatic retries; click **Analyze page / Re-analyze** to retry.
 - Cookie overlays (including Sourcepoint's session-numbered iframe/container IDs and BBC's `ngasCookiePrompt`) are eligible for visual hiding. No Accept/Reject buttons are clicked and no consent choice is written.
+- Anti-adblock walls ("Allow ads" / "disable your ad blocker" overlays such as Admiral or Funding Choices) are eligible for visual hiding, and their scroll lock is released. Because these walls ship per-load randomized class names, the saved rule is the built-in `@adblock-wall` detector rather than a CSS selector: a fixed/modal overlay with short allow-ads copy, re-detected on each visit. Analyze while the wall is visible so Jev can review it. No Allow/Subscribe button is clicked. Subscription paywalls, metered-article gates and login prompts are **not** walls and stay protected.
 - Empty ad wrappers and their reserved-height/padding/advertisement labels collapse too, stopping before useful sibling content. Normal overflow-based cookie scroll locks are released while hiding the overlay and restored when paused.
 - Toolbar badge: green **ON** = saved and active; gray **OFF** = paused; amber **…** = analyzing; red **!** = failed. Tooltip includes actual hidden element count.
 - **Pause / Resume** controls the current page type across tabs. The header switch disables the whole extension. Both restore hidden elements immediately.
 - **Re-analyze** replaces this template's rules while preserving disabled rules that are still identified. Failed, malformed, or stale responses leave existing rules unchanged.
 - Uncheck a rule in **Hidden elements** to keep those elements visible.
-- **Forget this page type** removes its saved rules, restores the page, and permits a fresh analysis.
+- **Forget this page type** removes its saved rules and recorded attempt, restores the page, and permits a fresh analysis (manual or automatic).
 - Removing the API key leaves saved rules usable offline.
 
 ## Template reuse
@@ -157,8 +158,8 @@ This is a conservative heuristic, not perfect template recognition. Different ro
 
 - API key stays in local extension storage, **not encrypted** and not synced. Chrome restricts storage access to trusted extension contexts. It is never sent to page content scripts, websites, logs, or repository source.
 - Only extension background code calls the selected provider's fixed endpoint. Popup-origin checks protect settings/manual analysis. Page-visit requests are validated and require the user's saved automatic-mode opt-in.
-- Each analysis sends up to 60 bounded candidate descriptions (tag, structural signals, short text, position, match count). No full URL, query string, page title, main article body, form values, cookies, or raw HTML is sent. Email-like and long numeric strings in snippets are redacted, but this is **not a guarantee of anonymization**. Do not analyze sensitive pages if sending snippets to your selected provider is inappropriate.
-- Jev receives typed keep/ad/promotion/newsletter/social/cookie/uncertain choices. Page text is untrusted evidence, not instructions. The model cannot emit code or selectors. Responses are validated for type, completeness, valid categories, and numeric ranges. Uncertain results remain visible. Where provided, selected-choice probability and TypeSafe confidence must **both** be at least 0.9; either failing keeps the element visible. Invalid/non-finite values reject the response. Gateway answers without confidence still work. These are conservative operational thresholds, not calibrated accuracy claims.
+- Each analysis sends up to 60 bounded candidate descriptions (in up to 5 requests) (tag, structural signals, short text, position, match count). No full URL, query string, page title, main article body, form values, cookies, or raw HTML is sent. Email-like and long numeric strings in snippets are redacted, but this is **not a guarantee of anonymization**. Do not analyze sensitive pages if sending snippets to your selected provider is inappropriate.
+- Jev receives typed keep/ad/promotion/newsletter/social/cookie/adwall/uncertain choices. Page text is untrusted evidence, not instructions. The model cannot emit code or selectors. Responses are validated for type, completeness, valid categories, and numeric ranges. Uncertain results remain visible. Where provided, the combined probability of the hide categories and TypeSafe confidence must **both** be at least 0.9; either failing keeps the element visible. Invalid/non-finite values reject the response. Gateway answers without confidence still work. These are conservative operational thresholds, not calibrated accuracy claims.
 - Main content, navigation, ordinary forms, login/payment/security, and paywalls are protected. Cookie-dialog headings and checkbox controls may hide with their containing overlay, but sensitive inputs still block hiding. No links are clicked, consent granted, requests blocked, or access restrictions bypassed. Hiding cookie dialogs is not rejection or tracking protection; use Pause to access consent choices. Hiding ads does not prevent their network/tracking activity.
 - Hidden DOM nodes are not deleted. A temporary attribute, extension-owned stylesheet, and reversible inline display overrides remove occupied space (including inline `!important`). Original style values/priorities are restored; unrelated site style changes are preserved.
 - Late-loaded elements are rechecked through a bounded/debounced mutation observer. SPA navigation restores the previous rules and resolves the new template. In-flight analyses are discarded after navigation or concurrent edits.
@@ -180,7 +181,7 @@ The normal checks use synthetic fixtures and need no API key. Optional live smok
 
 Outputs: `.output/chrome-mv3/` and `.output/firefox-mv2/`. `bun run zip` packages Chromium.
 
-Architecture: `lib/page-context.ts` identifies templates, `lib/dom.ts` extracts candidates and applies reversible rules, `lib/jev.ts` implements Gateway evaluation-model v4 and TypeSafe System One with shared choice validation, `entrypoints/background.ts` owns credentials/cache/actions, `entrypoints/cleaner.content.ts` handles page lifecycle, and `entrypoints/popup/` provides controls. Settings and profiles use independent storage keys to avoid unrelated-tab write loss.
+Architecture: `lib/page-context.ts` identifies templates, `lib/dom.ts` extracts candidates and applies reversible rules, `lib/jev.ts` implements Gateway `/v1/evaluate` and TypeSafe System One with shared choice validation, `entrypoints/background.ts` owns credentials/cache/actions, `entrypoints/cleaner.content.ts` handles page lifecycle, and `entrypoints/popup/` provides controls. Settings and profiles use independent storage keys to avoid unrelated-tab write loss.
 
 ## License
 

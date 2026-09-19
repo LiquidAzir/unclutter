@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { Provider } from "./providers";
 
 export const POLICY_VERSION = 1;
-export const ANALYSIS_VERSION = 2;
+export const ANALYSIS_VERSION = 3;
 export const categories = [
   "keep",
   "ad",
@@ -10,6 +10,7 @@ export const categories = [
   "newsletter",
   "social",
   "cookie",
+  "adwall",
   "uncertain",
 ] as const;
 export type Category = (typeof categories)[number];
@@ -54,6 +55,8 @@ export const snapshotSchema = z.object({
   url: z.string().max(4000),
 });
 export type Snapshot = z.infer<typeof snapshotSchema>;
+export const locationSchema = snapshotSchema.omit({ candidates: true });
+export type PageLocation = z.infer<typeof locationSchema>;
 export type PageState = {
   context: PageContext;
   profile: Profile | null;
