@@ -11,7 +11,10 @@ const clutter =
 // Stable vendor prefixes survive per-session numeric IDs. BBC's public ad
 // bootstrap uses Sourcepoint (cdn.privacy-mgmt.com) and ngasCookiePrompt.
 const consentPrefixes = ["sp_message_container_", "sp_message_iframe_"];
-const wallText = /ad[\s-]?block|allow(?:ing)? ads|whitelist(?:ing)? (?:us|our site|this site)/i;
+// English plus the common German, French, Spanish, Portuguese, Italian and
+// Dutch wordings. "adblock" itself is used verbatim in most languages.
+const wallText =
+  /ad[\s-]?block|allow(?:ing)? ads|whitelist(?:ing)? (?:us|our site|this site)|werbeblocker|bloqueur(?:s)? de pub|bloqueador(?:es)? de (?:anuncios|an[uú]ncios|publicidad)|blocco (?:degli )?annunci|blocco (?:della )?pubblicit|advertentieblokker/i;
 const stable = (value: string) =>
   value.length >= 3 &&
   value.length < 90 &&
@@ -152,6 +155,8 @@ export function collectCandidates(doc: Document): Candidate[] {
     ]),
   ];
   const seen = new Set<string>();
+  const covered: { el: Element; text: string }[] = [];
+  const flatText = (node: Element) => (node.textContent ?? "").replace(/\s+/g, " ").trim();
   const output: Candidate[] = [];
   for (const el of elements) {
     if (output.length >= 60) break;
@@ -173,6 +178,24 @@ export function collectCandidates(doc: Document): Candidate[] {
     const selector = selectorFor(el, doc);
     if (!selector || seen.has(selector)) continue;
     seen.add(selector);
+    // wrapper > slot > inner chains describe one block three times and crowd out
+    // the rest of the page. A selector is redundant only when EVERY element it
+    // matches sits inside an already-listed clutter block with identical text,
+    // so hiding that block hides it too and Jev judges the same evidence.
+    const matches = matchingElements(doc, selector);
+    if (
+      !wall &&
+      !cookie &&
+      matches.every((match) =>
+        covered.some(
+          (block) =>
+            block.el !== match && block.el.contains(match) && block.text === flatText(match),
+        ),
+      )
+    )
+      continue;
+    if (cookie || wall || clutter.test(signals))
+      for (const match of matches) covered.push({ el: match, text: flatText(match) });
     const copy = el.cloneNode(true) as Element;
     copy
       .querySelectorAll("script,style,noscript,svg,input,textarea,select,[contenteditable]")
@@ -184,7 +207,7 @@ export function collectCandidates(doc: Document): Candidate[] {
       signals: redact(signals).slice(0, 300),
       text: redact((copy.textContent ?? "").replace(/\s+/g, " ").trim()).slice(0, 450),
       position,
-      count: matchingElements(doc, selector).length,
+      count: matches.length,
     });
   }
   return output;

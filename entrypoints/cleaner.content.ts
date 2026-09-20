@@ -101,6 +101,15 @@ export default defineContentScript({
             })) as Reply<null>,
           );
         },
+        onUndo: async (selector) => {
+          unwrap(
+            (await browser.runtime.sendMessage({
+              type: "unpick",
+              context: pageContext(document, location.href),
+              selector,
+            })) as Reply<null>,
+          );
+        },
         onEnd: () => {
           stopPicker = undefined;
           void browser.runtime

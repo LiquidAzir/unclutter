@@ -119,6 +119,19 @@ function render() {
     selector.textContent = rule.selector;
     info.append(title, selector);
     label.append(checkbox, info);
+    if (rule.category === "manual") {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "text-button danger rule-remove";
+      remove.textContent = "Remove";
+      remove.disabled = !!busy;
+      remove.setAttribute("aria-label", `Remove rule ${rule.selector}`);
+      remove.addEventListener("click", (event) => {
+        event.preventDefault();
+        void act({ type: "deleteRule", tabId, selector: rule.selector });
+      });
+      label.append(remove);
+    }
     rules.append(label);
     checkbox.addEventListener(
       "change",

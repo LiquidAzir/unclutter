@@ -9,6 +9,8 @@ import {
   contextSchema,
   locationSchema,
   mergeRules,
+  removeManualRule,
+  staleStorageKeys,
   POLICY_VERSION,
   ANALYSIS_VERSION,
   shouldAutoAnalyze,
@@ -47,6 +49,11 @@ const uiMessage = z.discriminatedUnion("type", [
   }),
   z.object({ type: z.literal("forget"), tabId: z.number().int() }),
   z.object({ type: z.literal("pick"), tabId: z.number().int() }),
+  z.object({
+    type: z.literal("deleteRule"),
+    tabId: z.number().int(),
+    selector: z.string().max(400),
+  }),
 ]);
 const pageMessage = z.discriminatedUnion("type", [
   z.object({
@@ -63,6 +70,11 @@ const pageMessage = z.discriminatedUnion("type", [
     type: z.literal("picked"),
     context: contextSchema,
     selector: z.string().min(1).max(400).refine(isAllowedSelector),
+  }),
+  z.object({
+    type: z.literal("unpick"),
+    context: contextSchema,
+    selector: z.string().min(1).max(400),
   }),
   z.object({ type: z.literal("pickEnd"), context: contextSchema }),
 ]);
@@ -129,6 +141,12 @@ export default defineBackground(() => {
       target: { tabId },
       files: ["/content-scripts/cleaner.js"],
     });
+  };
+  // A picker-only profile (never AI-analyzed) with no rules left is just noise.
+  const saveOrDrop = async (next: Profile) => {
+    if (!next.rules.length && !next.analysisVersion)
+      await browser.storage.local.remove(profileKey(next.key));
+    else await browser.storage.local.set({ [profileKey(next.key)]: next });
   };
   const send = async <T>(tabId: number, type: string): Promise<T> => {
     const ask = async () =>
@@ -245,6 +263,10 @@ export default defineBackground(() => {
 
   browser.runtime.onInstalled.addListener(() => {
     void (async () => {
+      const stale = staleStorageKeys(Object.keys(await browser.storage.local.get(null)));
+      if (stale.length) await browser.storage.local.remove(stale);
+    })().catch(() => undefined);
+    void (async () => {
       const tabs = await browser.tabs.query({ url: ["http://*/*", "https://*/*"] });
       await Promise.all(
         tabs
@@ -287,13 +309,22 @@ export default defineBackground(() => {
           picking.delete(sender.tab.id);
           return null;
         }
-        if (message.type === "picked") {
+        if (message.type === "picked" || message.type === "unpick") {
           const armed = picking.get(sender.tab.id);
           if (!armed || Date.now() - armed > PICK_SESSION_MS)
             throw new Error("Picker session expired. Start it again from the popup.");
           if (jobs.has(message.context.key))
             throw new Error("Analysis in progress. Try again in a moment.");
           const before = await profile(message.context);
+          if (message.type === "unpick") {
+            if (!before) throw new Error("Rule not found.");
+            await saveOrDrop({
+              ...before,
+              rules: removeManualRule(before.rules, message.selector),
+            });
+            await broadcast();
+            return null;
+          }
           if (before && !before.enabled) throw new Error("Resume this page type first.");
           const rule = { selector: message.selector, category: "manual" as const, enabled: true };
           // analysisVersion 0 = never AI-analyzed: Analyze (manual or automatic)
@@ -391,7 +422,13 @@ export default defineBackground(() => {
       // Forgetting also clears the recorded attempt so a fresh analysis (manual
       // or automatic) is possible and old failures stop showing.
       if (message.type === "forget")
-        await browser.storage.local.remove([profileKey(saved.key), attemptKeyFor(saved.key)]);
+        await browser.storage.local.remove([
+          profileKey(saved.key),
+          attemptKeyFor(saved.key),
+          wallAttemptKeyFor(saved.key),
+        ]);
+      else if (message.type === "deleteRule")
+        await saveOrDrop({ ...saved, rules: removeManualRule(saved.rules, message.selector) });
       else {
         if (message.type === "toggle") saved.enabled = message.enabled;
         if (message.type === "rule") {

@@ -127,6 +127,24 @@ export function addRule(before: Rule[], rule: Rule): Rule[] {
     throw new Error(`This page type already has ${MAX_RULES} rules. Remove some first.`);
   return [...before, rule];
 }
+// Only the user's own picker rules can be deleted; Jev's rules are switched off
+// instead so a re-analysis remembers the keep-visible choice.
+export function removeManualRule(before: Rule[], selector: string): Rule[] {
+  const rule = before.find((old) => old.selector === selector);
+  if (!rule) throw new Error("Rule not found.");
+  if (rule.category !== "manual") throw new Error("Only your own rules can be removed.");
+  return before.filter((old) => old !== rule);
+}
+// Attempt records from older analysis versions and profiles from older policy
+// versions can never be read again; they only consume storage.
+export function staleStorageKeys(keys: string[]): string[] {
+  return keys.filter((key) => {
+    const attempt = /^(?:auto|wall):.*:a(\d+)$/.exec(key);
+    if (attempt) return Number(attempt[1]) !== ANALYSIS_VERSION;
+    const profile = /^profile:.*\|v(\d+)\|[^|]*$/.exec(key);
+    return !!profile && Number(profile[1]) !== POLICY_VERSION;
+  });
+}
 export type Reply<T> = { ok: true; data: T } | { ok: false; error: string };
 export function unwrap<T>(reply: Reply<T>): T {
   if (!reply.ok) throw new Error(reply.error);
